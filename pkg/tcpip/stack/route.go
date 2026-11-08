@@ -515,6 +515,15 @@ func (r *Route) isValidForOutgoing() bool {
 	return r.isValidForOutgoingRLocked()
 }
 
+// IsValidForOutgoing reports whether this route can still be used to send
+// packets (outgoing NIC enabled, local address endpoint alive, etc.).
+//
+// Phaethon: exported so the TCP endpoint can detect a route invalidated by
+// LinkNIC removal and rebuild it instead of failing every send forever.
+func (r *Route) IsValidForOutgoing() bool {
+	return r.isValidForOutgoing()
+}
+
 // +checklocksread:r.mu
 func (r *Route) isValidForOutgoingRLocked() bool {
 	if !r.outgoingNIC.Enabled() {

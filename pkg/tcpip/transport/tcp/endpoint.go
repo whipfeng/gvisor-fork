@@ -425,6 +425,11 @@ type Endpoint struct {
 	// This allows v2 proxy connections to bypass the stack-level RouteSelector
 	// and use proxy-specific routing (direct IPIP to peer's LinkNIC).
 	RouteFunc func() stack.RouteDecision `state:"nosave"`
+	// nextRouteHealAttempt throttles route self-healing after the current
+	// route stops being valid (typically its LinkNIC was removed by a mesh
+	// link rebuild). A rebuild walks the route selector and takes p2p manager
+	// locks, so it must not run per packet while the new NIC is not ready.
+	nextRouteHealAttempt tcpip.MonotonicTime `state:"nosave"`
 	ipv4TTL           uint8
 	ipv6HopLimit      int16
 	isConnectNotified bool

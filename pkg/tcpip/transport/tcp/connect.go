@@ -1029,12 +1029,84 @@ func (e *Endpoint) sendEmptyRaw(flags header.TCPFlags, seq, ack seqnum.Value, rc
 	return e.sendRaw(pkt, flags, seq, ack, rcvWnd)
 }
 
+// healRouteLocked rebuilds e.route when it can no longer send, which happens
+// when the LinkNIC backing the route is removed (mesh link rebuild, peer
+// reconnect). Without this, every subsequent send fails with
+// ErrInvalidEndpointState and the connection hangs forever instead of
+// re-routing.
+//
+// Throttled to at most one attempt per second: a rebuild runs the route
+// selector (Dijkstra) and takes p2p manager locks, so a NIC that is not ready
+// yet must not trigger a lookup on every packet. The caller drops the current
+// segment and TCP retransmission timers retry later.
+//
+// +checklocks:e.mu
+func (e *Endpoint) healRouteLocked() tcpip.Error {
+	now := e.stack.Clock().NowMonotonic()
+	if now.Before(e.nextRouteHealAttempt) {
+		return &tcpip.ErrInvalidEndpointState{}
+	}
+	e.nextRouteHealAttempt = now.Add(1 * time.Second)
+
+	if len(e.effectiveNetProtos) == 0 {
+		util.LogModuleWarn("gvisor", "[TCP-REROUTE] no network protocol recorded, cannot rebuild route")
+		return &tcpip.ErrInvalidEndpointState{}
+	}
+	netProto := e.effectiveNetProtos[0]
+	local := e.TransportEndpointInfo.ID.LocalAddress
+	remote := e.TransportEndpointInfo.ID.RemoteAddress
+
+	var (
+		r   *stack.Route
+		err tcpip.Error
+	)
+	if e.RouteFunc != nil {
+		r, err = e.stack.BuildRouteFromDecision(e.RouteFunc(), netProto, local, remote)
+	}
+	if r == nil {
+		// boundNICID is the NIC the connection was originally bound to. After a
+		// link rebuild that NIC is gone, so a strict lookup fails forever —
+		// fall back to 0 and let the route selector pick a live NIC.
+		r, err = e.stack.FindRoute(e.boundNICID, local, remote, netProto, false /* multicastLoop */)
+		if err != nil && e.boundNICID != 0 {
+			r, err = e.stack.FindRoute(0, local, remote, netProto, false /* multicastLoop */)
+		}
+	}
+	if err != nil {
+		util.LogModuleWarn("gvisor", "[TCP-REROUTE] rebuild route failed: local=%s remote=%s nicID=%d err=%v",
+			local, remote, e.boundNICID, err)
+		return err
+	}
+
+	old := e.route
+	e.route = r
+	if old != nil {
+		old.Release()
+	}
+	// GSO parameters are derived from the route (NIC capabilities).
+	e.initGSO()
+
+	util.LogModuleInfo("gvisor", "[TCP-REROUTE] route healed: local=%s remote=%s nicID=%d",
+		r.LocalAddress(), remote, r.NICID())
+	return nil
+}
+
 // sendRaw sends a TCP segment to the endpoint's peer. This method takes
 // ownership of pkt. pkt must not have any headers set.
 //
 // +checklocks:e.mu
 // +checklocksalias:e.snd.ep.mu=e.mu
 func (e *Endpoint) sendRaw(pkt *stack.PacketBuffer, flags header.TCPFlags, seq, ack seqnum.Value, rcvWnd seqnum.Size) tcpip.Error {
+	// Self-heal a route invalidated by NIC removal before touching any
+	// route-derived value below. MaxHeaderLength/TTL/GSO all reach into the
+	// route's network endpoint, which is already closed once the NIC is gone.
+	if e.route != nil && !e.route.IsValidForOutgoing() {
+		if herr := e.healRouteLocked(); herr != nil {
+			// Drop this segment; retransmission timers will retry once the
+			// route can be rebuilt (e.g. the peer's new LinkNIC is up).
+			return herr
+		}
+	}
 	var sackBlocks []header.SACKBlock
 	if e.EndpointState() == StateEstablished && e.rcv.pendingRcvdSegments.Len() > 0 && (flags&header.TCPFlagAck != 0) {
 		sackBlocks = e.sack.Blocks[:e.sack.NumBlocks]
