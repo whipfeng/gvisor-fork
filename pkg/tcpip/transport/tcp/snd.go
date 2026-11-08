@@ -436,7 +436,7 @@ func (s *sender) updateMaxPayloadSize(mtu, count int) {
 			nextSeg = seg
 		}
 
-		if s.ep.SACKPermitted && s.ep.scoreboard.IsSACKED(seg.sackBlock()) {
+		if seg.acked {
 			// Update sackedOut for new maximum payload size.
 			s.SackedOut -= s.pCount(seg, oldMSS)
 			s.SackedOut += s.pCount(seg, s.MaxPayloadSize)
@@ -669,6 +669,7 @@ func (s *sender) retransmitTimerExpired() tcpip.Error {
 	// information as we lack more rigorous checks to validate if the SACK
 	// information is usable after an RTO.
 	s.ep.scoreboard.Reset()
+	s.resetSACKStateLocked()
 	s.updateWriteNext(s.writeList.Front())
 
 	// RFC 1122 4.2.2.17: Start sending zero window probes when we still see a
@@ -705,6 +706,28 @@ func (s *sender) pCount(seg *segment, maxPayloadSize int) int {
 	}
 
 	return (size-1)/maxPayloadSize + 1
+}
+
+// resetSACKStateLocked expunges all SACK accounting after the scoreboard has
+// been reset (RTO or endpoint restore).
+//
+// SackedOut is maintained as an invariant:
+//
+//	SackedOut == Σ pCount(seg) over writeList segments with seg.acked == true
+//
+// walkSACK is the only increment site, and it keys off seg.acked; the
+// cumulative-ACK path and updateMaxPayloadSize decrement/adjust using the same
+// flag. Whenever the receiver's SACK information is discarded wholesale, both
+// sides of that invariant must be cleared together — otherwise the flag
+// outlives the counter and later decrements drive SackedOut negative, which
+// skews RACK's duplicate-ACK test (rack.go).
+//
+// +checklocks:s.ep.mu
+func (s *sender) resetSACKStateLocked() {
+	s.SackedOut = 0
+	for seg := s.writeList.Front(); seg != nil; seg = seg.Next() {
+		seg.acked = false
+	}
 }
 
 // splitSeg splits a given segment at the size specified and inserts the
@@ -1164,8 +1187,11 @@ func (s *sender) enterRecovery() {
 	// We inflate the cwnd by 3 to account for the 3 packets which triggered
 	// the 3 duplicate ACKs and are now not in flight.
 	s.SndCwnd = s.Ssthresh + 3
-	s.SackedOut = 0
-	// SetPipe() owns all SACK accounting for the duration of recovery.
+	// NOTE: SackedOut must NOT be reset here. It is maintained as an
+	// invariant "SackedOut == Σ pCount(seg) over acked segments" and is
+	// cleared only when the SACK state itself is expunged (RTO / restore).
+	// Resetting it here while segments keep their acked bit made the
+	// subsequent cumulative-ACK decrement drive SackedOut negative.
 	s.sackedOutsideRecovery = 0
 	s.DupAckCount = 0
 	s.FastRecovery.First = s.SndUna
@@ -1790,7 +1816,10 @@ func (s *sender) handleRcvdSegment(rcvdSeg *segment) {
 			// already been accounted for in SetPipe() (during loss
 			// recovery) or in sackedOutsideRecovery below (outside
 			// of it).
-			if !s.ep.SACKPermitted || !s.ep.scoreboard.IsSACKED(seg.sackBlock()) {
+			// Increment/decrement SackedOut using the segment's own
+			// acked bit so the accounting is symmetric with walkSACK,
+			// which is the only place that increments it.
+			if !seg.acked {
 				s.Outstanding -= s.pCount(seg, s.MaxPayloadSize)
 			} else {
 				s.SackedOut -= s.pCount(seg, s.MaxPayloadSize)
