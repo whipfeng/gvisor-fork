@@ -411,6 +411,9 @@ func (rc *rackControl) reorderTimerExpired() tcpip.Error {
 		rc.snd.reduceForLoss()
 		rc.snd.enterRecovery()
 		fastRetransmit = true
+		// Recompute pipe excluding the segments just marked lost, so
+		// DoRecovery can use the window they were holding.
+		rc.snd.SetPipe()
 	}
 
 	rc.DoRecovery(nil, fastRetransmit)

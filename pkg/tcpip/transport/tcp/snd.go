@@ -1317,7 +1317,12 @@ func (s *sender) SetPipe() {
 			// NOTE: here we mark the whole segment as lost. We do not try
 			// and test every byte in our write buffer as we maintain our
 			// pipe in terms of outstanding packets and not bytes.
-			if !s.ep.scoreboard.IsRangeLost(sb) {
+			// RACK may already have marked this segment lost (seg.lost),
+			// possibly after the scoreboard was expunged by an RTO. Such a
+			// segment is queued for retransmission and must not occupy the
+			// congestion window, otherwise pipe stays inflated and cwnd is
+			// clamped to a handful of segments after recovery starts.
+			if !s1.lost && !s.ep.scoreboard.IsRangeLost(sb) {
 				pipe++
 			}
 			// SetPipe():
@@ -1469,6 +1474,10 @@ func (s *sender) walkSACK(rcvdSeg *segment) bool {
 				s.rc.update(seg, rcvdSeg)
 				s.rc.detectReorder(seg)
 				seg.acked = true
+				// A SACKed segment is no longer lost; keep seg.lost in sync
+				// so SetPipe / DoRecovery do not treat it as awaiting
+				// retransmission.
+				seg.lost = false
 				s.SackedOut += s.pCount(seg, s.MaxPayloadSize)
 			}
 			seg = seg.Next()
@@ -1901,6 +1910,10 @@ func (s *sender) handleRcvdSegment(rcvdSeg *segment) {
 			s.reduceForLoss()
 			s.enterRecovery()
 			fastRetransmit = true
+			// Recompute pipe now that seg.lost has been set: SetPipe skips
+			// those segments so the freshly freed window can actually be
+			// used by DoRecovery below.
+			s.SetPipe()
 		}
 
 		if s.FastRecovery.Active {
