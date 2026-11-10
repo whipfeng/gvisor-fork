@@ -1345,8 +1345,15 @@ func (s *sender) detectLoss(seg *segment) (fastRetransmit bool) {
 	// If RACK is enabled and there is no reordering we should honor the
 	// three duplicate ACK rule to enter recovery.
 	// See: https://tools.ietf.org/html/draft-ietf-tcpm-rack-08#section-4
+	//
+	// Phaethon experiment (branch experiment/rack-dupack-coexist): the draft's
+	// blanket "RACK.reord disables dup-ACK fast retransmit" makes a genuine
+	// loss wait for RTO once reordering has ever been observed (reord is
+	// sticky). Keep the gate for bare reordering, but let dup-ACK recovery
+	// through when the SACK scoreboard has already marked the head lost —
+	// that is a real hole, not just a delayed segment.
 	if s.ep.SACKPermitted && s.ep.tcpRecovery&tcpip.TCPRACKLossDetection != 0 {
-		if s.rc.Reord {
+		if s.rc.Reord && !s.ep.scoreboard.IsLost(s.SndUna) {
 			return false
 		}
 	}
