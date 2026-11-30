@@ -104,6 +104,12 @@ type RouteDecision struct {
 	// limit is smaller than the LinkNIC MTU, and an oversize frame there is
 	// IP-fragmented (fragile across middleboxes).
 	MeshEgress bool
+
+	// InnerMTU is the overlay inner-packet budget for this decision, derived
+	// from the minimum leg budget along the chosen mesh path. Zero falls back
+	// to the stack-wide ipipInnerMTU. Consumed by routeMTU, so MSS and inner
+	// fragmentation both honour it for originated and forwarded packets.
+	InnerMTU uint32
 }
 
 // RouteSelector is a callback function that makes routing decisions
@@ -684,6 +690,9 @@ func (s *Stack) IPIPInnerMTU() uint32 {
 // the NIC MTU.
 func (s *Stack) routeMTU(decision RouteDecision) uint32 {
 	if decision.MeshEgress || decision.NeedIPIP {
+		if decision.InnerMTU != 0 {
+			return decision.InnerMTU
+		}
 		return s.ipipInnerMTU
 	}
 	return 0
