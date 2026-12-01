@@ -1063,8 +1063,10 @@ func (e *endpoint) forwardWithIPIPEncapsulation(route *stack.Route, pkt *stack.P
 		pktHdr.SetChecksum(0)
 		pktHdr.SetChecksum(^pktHdr.CalculateChecksum())
 
-		networkMTU, err := calculateNetworkMTU(innerMTU, uint32(len(innerHdr)))
+		networkMTU, err := calculateNetworkMTU(innerMTU, uint32(innerHdr.HeaderLength()))
 		if err != nil {
+			util.LogModuleDebug("ipip", "fragment inner budget error: len=%d innerMTU=%d err=%v\n",
+				len(innerPkt), innerMTU, err)
 			return &ip.ErrOther{Err: err}
 		}
 		util.LogModuleDebug("ipip", "fragment inner: len=%d innerMTU=%d networkMTU=%d\n",
@@ -1174,8 +1176,10 @@ func (e *endpoint) writeWithIPIPEncapsulation(r *stack.Route, pkt *stack.PacketB
 	// Same inner-MTU contract as the forwarding path: fragment before
 	// encapsulation so the outer path never fragments.
 	if innerMTU := r.MTU(); innerMTU != 0 && uint32(len(innerPkt)) > innerMTU {
-		networkMTU, err := calculateNetworkMTU(innerMTU, uint32(len(innerIP)))
+		networkMTU, err := calculateNetworkMTU(innerMTU, uint32(innerIP.HeaderLength()))
 		if err != nil {
+			util.LogModuleDebug("ipip", "originate fragment inner budget error: len=%d innerMTU=%d err=%v\n",
+				len(innerPkt), innerMTU, err)
 			return err
 		}
 		util.LogModuleDebug("ipip", "originate fragment inner: len=%d innerMTU=%d networkMTU=%d\n",
