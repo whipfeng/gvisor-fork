@@ -647,6 +647,14 @@ func (e *endpoint) writePacketPostRouting(r *stack.Route, pkt *stack.PacketBuffe
 				// otherwise every fragment inherits it and a downstream hop
 				// that honours PMTUD drops it.
 				h.SetFlagsFragmentOffset(h.Flags()&^header.IPv4FlagDontFragment, h.FragmentOffset())
+				// RFC 6864 §4.3: DF senders legitimately leave ID=0 (no
+				// uniqueness requirement while the datagram stays atomic).
+				// Clearing DF makes it non-atomic and reassembly keys on
+				// (src, dst, proto, ID) — leaving ID=0 keys EVERY in-flight
+				// forwarded datagram of the flow under one reassembly entry,
+				// so fragments of consecutive packets mix and every large
+				// packet is corrupted or dropped (bulk collapse). Assign a
+				// unique ID before fragmenting.
 				util.LogModuleDebug("gvisor", "mesh buffer fragment DF: src=%s dst=%s proto=%d len=%d networkMTU=%d\n",
 					h.SourceAddress(), h.DestinationAddress(), h.Protocol(), pkt.Size(), networkMTU)
 			} else if pkt.NetworkPacketInfo.IsForwardedPacket {
