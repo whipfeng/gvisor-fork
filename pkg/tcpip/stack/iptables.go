@@ -217,6 +217,13 @@ func EmptyNATTable() Table {
 
 // GetTable returns a table with the given id and IP version. It panics when an
 // invalid id is provided.
+// ConnTrackEntries returns the number of live conntrack entries tracked for
+// forwarded flows. Phaethon diagnostic hook: forwarded-flow table growth can
+// slow forwarding lookups (2026-12-02 edge-a incident).
+func (it *IPTables) ConnTrackEntries() int {
+	return it.connections.NumEntries()
+}
+
 func (it *IPTables) GetTable(id TableID, ipv6 bool) Table {
 	it.mu.RLock()
 	defer it.mu.RUnlock()

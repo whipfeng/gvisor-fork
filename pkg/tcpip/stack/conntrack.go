@@ -1049,6 +1049,21 @@ func (cn *conn) handlePacket(pkt *PacketBuffer, hook Hook, rt *Route) bool {
 
 // bucket gets the conntrack bucket for a tupleID.
 // +checklocksread:ct.mu
+// NumEntries returns the total number of live conntrack entries across all
+// buckets. Diagnostic: forwarded-flow table growth (2026-12-02 edge-a 事故
+// 排查口子——表膨胀会拖慢转发查表)。
+func (ct *ConnTrack) NumEntries() int {
+	ct.mu.RLock()
+	defer ct.mu.RUnlock()
+	n := 0
+	for i := range ct.buckets {
+		for conn := ct.buckets[i].tuples.Front(); conn != nil; conn = conn.Next() {
+			n++
+		}
+	}
+	return n
+}
+
 func (ct *ConnTrack) bucket(id tupleID) int {
 	return ct.bucketWithTableLength(id, len(ct.buckets))
 }
