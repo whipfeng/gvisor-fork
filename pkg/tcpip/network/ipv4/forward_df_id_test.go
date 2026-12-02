@@ -1,21 +1,23 @@
 package ipv4_test
 
 import (
-	"bytes"
 	"testing"
 	"time"
 
+	"gvisor.dev/gvisor/pkg/buffer"
 	"gvisor.dev/gvisor/pkg/tcpip"
 	"gvisor.dev/gvisor/pkg/tcpip/header"
 	"gvisor.dev/gvisor/pkg/tcpip/link/channel"
 	"gvisor.dev/gvisor/pkg/tcpip/network/ipv4"
 	"gvisor.dev/gvisor/pkg/tcpip/stack"
-	"gvisor.dev/gvisor/pkg/tcpip/transport/udp"
-	"gvisor.dev/gvisor/pkg/waiter"
 )
 
 // 回归：转发路径在 mesh 内层预算（RouteDecision.InnerMTU/ExplicitMTU）下对
 // DF+ID=0 的包分片时，必须先分配唯一 ID。
+//
+// 场景必须走真实转发入口（InjectInbound → forwardPacketWithRoute →
+// writePacketPostRouting(headerIncluded=true)）。本地 UDP 写路径会由
+// addIPHeader 先分配 ID，覆盖不到本缺陷。
 //
 // RFC 6864 §4.3：DF 发送端合法地留 ID=0（原子数据包无唯一性要求）。清 DF
 // 分片后数据包变为非原子，重组以 (src,dst,proto,ID) 为键——保留 ID=0 会让
@@ -32,11 +34,8 @@ func TestForwardedDFFragmentsGetUniqueIDs(t *testing.T) {
 	dstAddr := tcpip.AddrFrom4([4]byte{10, 2, 0, 2})
 
 	s := stack.New(stack.Options{
-		NetworkProtocols:   []stack.NetworkProtocolFactory{ipv4.NewProtocol},
-		TransportProtocols: []stack.TransportProtocolFactory{udp.NewProtocol},
+		NetworkProtocols: []stack.NetworkProtocolFactory{ipv4.NewProtocol},
 	})
-	s.SetForwardingDefaultAndAllNICs(ipv4.ProtocolNumber, true)
-
 	srcEP := channel.New(512, 1600, "")
 	egressEP := channel.New(512, 1600, "")
 	if err := s.CreateNIC(srcNIC, srcEP); err != nil {
@@ -45,35 +44,33 @@ func TestForwardedDFFragmentsGetUniqueIDs(t *testing.T) {
 	if err := s.CreateNIC(egressNIC, egressEP); err != nil {
 		t.Fatalf("CreateNIC(egress): %v", err)
 	}
+	if err := s.SetForwardingDefaultAndAllNICs(ipv4.ProtocolNumber, true); err != nil {
+		t.Fatalf("SetForwardingDefaultAndAllNICs: %v", err)
+	}
 	if err := s.AddProtocolAddress(srcNIC, tcpip.ProtocolAddress{
 		Protocol:          ipv4.ProtocolNumber,
 		AddressWithPrefix: tcpip.AddressWithPrefix{Address: srcAddr, PrefixLen: 24},
 	}, stack.AddressProperties{}); err != nil {
-		t.Fatalf("AddProtocolAddress: %v", err)
+		t.Fatalf("AddProtocolAddress(src): %v", err)
+	}
+	if err := s.AddProtocolAddress(egressNIC, tcpip.ProtocolAddress{
+		Protocol: ipv4.ProtocolNumber,
+		AddressWithPrefix: tcpip.AddressWithPrefix{
+			Address: tcpip.AddrFrom4([4]byte{10, 2, 0, 1}), PrefixLen: 24,
+		},
+	}, stack.AddressProperties{}); err != nil {
+		t.Fatalf("AddProtocolAddress(egress): %v", err)
 	}
 
 	s.SetRouteSelector(func(src, dst tcpip.Address) stack.RouteDecision {
 		return stack.RouteDecision{EgressNIC: egressNIC, MeshEgress: true, InnerMTU: explicitMTU, Cacheable: false}
 	})
 
-	var wq waiter.Queue
-	uep, err := s.NewEndpoint(header.UDPProtocolNumber, ipv4.ProtocolNumber, &wq)
-	if err != nil {
-		t.Fatalf("NewEndpoint: %v", err)
-	}
-	defer uep.Close()
-	if err := uep.Bind(tcpip.FullAddress{NIC: srcNIC, Addr: srcAddr, Port: 12345}); err != nil {
-		t.Fatalf("Bind: %v", err)
-	}
-	if err := uep.Connect(tcpip.FullAddress{NIC: srcNIC, Addr: dstAddr, Port: 9}); err != nil {
-		t.Fatalf("Connect: %v", err)
-	}
-
 	for i := 0; i < 2; i++ {
-		payload := bytes.NewReader(bytes.Repeat([]byte{byte('a' + i)}, payloadSize))
-		if _, werr := uep.Write(payload, tcpip.WriteOptions{}); werr != nil {
-			t.Fatalf("write %d: %v", i, werr)
-		}
+		raw := buildForwardedDFPacket(srcAddr, dstAddr, payloadSize)
+		pkt := stack.NewPacketBuffer(stack.PacketBufferOptions{Payload: buffer.MakeWithData(raw)})
+		srcEP.InjectInbound(ipv4.ProtocolNumber, pkt)
+		pkt.DecRef()
 	}
 
 	var frags []header.IPv4
@@ -93,21 +90,15 @@ func TestForwardedDFFragmentsGetUniqueIDs(t *testing.T) {
 		t.Fatalf("期望至少 4 个分片（2 包 × ≥2 片），得到 %d", len(frags))
 	}
 
-	// 按 FragmentID 分组：一组 = 一个数据包。组数必须等于数据包数（2），
-	// 且每组恰好一个首片（offset=0, More=1）与一个末片（offset>0, More=0）。
+	// 按 ID 分组：一组 = 一个数据包。组数必须等于数据包数（2），且每组恰好
+	// 一个首片（offset=0, More=1）与一个末片（offset>0, More=0）。
 	// 修复前：两个数据包共享 ID=0 → 单组 4 个分片、两个"首片" → 此处失败。
-	type fragKey struct {
-		more  bool
-		first bool
-	}
 	groups := map[uint16][]header.IPv4{}
 	for i, f := range frags {
 		if f.ID() == 0 {
 			t.Fatalf("分片 %d 的 ID 为 0（修复未生效）", i)
 		}
 		groups[f.ID()] = append(groups[f.ID()], f)
-		_ = i
-		_ = fragKey{}
 	}
 	if len(groups) != 2 {
 		t.Fatalf("两个数据包应有 2 个不同的重组键，得 %d 个: %v", len(groups), ids2keys(groups))
@@ -130,6 +121,27 @@ func TestForwardedDFFragmentsGetUniqueIDs(t *testing.T) {
 			t.Fatalf("ID %d 的分片形态异常: firsts=%d lasts=%d（碎片串包症状）", id, firsts, lasts)
 		}
 	}
+}
+
+// buildForwardedDFPacket 构造一个转发节点收到的报文：DF=1、ID=0、整包 1420
+// （20 头 + 1400 载荷），正是源端 TUN（1400）发出的满尺寸段在路径窄化时的形态。
+func buildForwardedDFPacket(src, dst tcpip.Address, payloadSize int) []byte {
+	raw := make([]byte, header.IPv4MinimumSize+payloadSize)
+	ip := header.IPv4(raw)
+	ip.Encode(&header.IPv4Fields{
+		TotalLength: uint16(len(raw)),
+		TTL:         64,
+		Protocol:    uint8(header.UDPProtocolNumber),
+		SrcAddr:     src,
+		DstAddr:     dst,
+		Flags:       header.IPv4FlagDontFragment,
+		ID:          0,
+	})
+	ip.SetChecksum(^ip.CalculateChecksum())
+	for i := header.IPv4MinimumSize; i < len(raw); i++ {
+		raw[i] = byte(i)
+	}
+	return raw
 }
 
 func ids2keys(groups map[uint16][]header.IPv4) []uint16 {
