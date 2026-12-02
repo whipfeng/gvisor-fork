@@ -655,6 +655,9 @@ func (e *endpoint) writePacketPostRouting(r *stack.Route, pkt *stack.PacketBuffe
 				// so fragments of consecutive packets mix and every large
 				// packet is corrupted or dropped (bulk collapse). Assign a
 				// unique ID before fragmenting.
+				if h.ID() == 0 {
+					h.SetID(e.getID())
+				}
 				util.LogModuleDebug("gvisor", "mesh buffer fragment DF: src=%s dst=%s proto=%d len=%d networkMTU=%d\n",
 					h.SourceAddress(), h.DestinationAddress(), h.Protocol(), pkt.Size(), networkMTU)
 			} else if pkt.NetworkPacketInfo.IsForwardedPacket {
