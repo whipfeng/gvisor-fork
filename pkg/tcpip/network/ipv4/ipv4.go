@@ -858,16 +858,18 @@ func (e *endpoint) forwardUnicastPacket(pkt *stack.PacketBuffer) ip.ForwardingEr
 	}
 
 	ttl := h.TTL()
-	if ttl == 0 {
+	// As per RFC 791 page 30, Time to Live, the field is decremented at every
+	// router processing the datagram and the datagram is discarded when the
+	// field becomes zero. The decrement happens in forwardPacketWithRoute, so
+	// the entry check must look at ttl <= 1: a packet arriving with TTL=1
+	// would be decremented to 0, meaning this hop is where it expires. The
+	// original upstream check (ttl == 0) let such packets through and reported
+	// Time Exceeded one hop too late. This matches the IPIP branch below,
+	// which already uses h.TTL() <= 1 before decrementing the inner header.
+	if ttl <= 1 {
 		// Phaethon diagnostic: TTL exceeded
-		util.LogModuleDebug("forward", "TTL=0 exceeded: src=%s dst=%s\n",
-			srcAddr, dstAddr)
-		// As per RFC 792 page 6, Time Exceeded Message,
-		//
-		//  If the gateway processing a datagram finds the time to live field
-		//  is zero it must discard the datagram.  The gateway may also notify
-		//  the source host via the time exceeded message.
-		//
+		util.LogModuleDebug("forward", "TTL=%d exceeded: src=%s dst=%s\n",
+			ttl, srcAddr, dstAddr)
 		// We return the original error rather than the result of returning
 		// the ICMP packet because the original error is more relevant to
 		// the caller.
