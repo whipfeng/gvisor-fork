@@ -20,7 +20,9 @@ while read local_ref local_sha remote_ref remote_sha; do
             ;;
     esac
 
-    # 禁止推送 automation / automation 等 authorship 元数据提交
+    # 禁止推送自动化工具的 authorship / 会话元数据提交
+    # 具体作者特征从本地 .git/info/ai-author-patterns.txt 读取，避免把工具名写入公开仓库
+    ai_patterns_file="$(git rev-parse --git-dir)/info/ai-author-patterns.txt"
     if [ "$local_sha" != "$zero" ]; then
         if [ "$remote_sha" != "$zero" ] && git cat-file -e "${remote_sha}^{commit}" 2>/dev/null; then
             rev_range="${remote_sha}..${local_sha}"
@@ -29,7 +31,7 @@ while read local_ref local_sha remote_ref remote_sha; do
         fi
         bad_commit=$(git rev-list $rev_range 2>/dev/null | while read -r c; do
             ident=$(git log -1 --format='%an <%ae>' "$c" 2>/dev/null)
-            if [[ "$ident" == *automation* || "$ident" == *automation* || "$ident" == *automation* ]]; then
+            if [ -f "$ai_patterns_file" ] && printf '%s\n' "$ident" | grep -qiFf "$ai_patterns_file"; then
                 echo "$c 作者=$ident"
                 break
             fi

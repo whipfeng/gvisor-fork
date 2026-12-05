@@ -1,4 +1,1 @@
-# Local tool state
-.cli-local/
-.cli-local/
-.cli-local/
+# Local tool state is kept in .git/info/exclude (not tracked in this repo)
