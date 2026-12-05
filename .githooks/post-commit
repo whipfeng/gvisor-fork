@@ -1,0 +1,6 @@
+#!/bin/bash
+# 提交后立即清除 AI authorship notes，避免元数据在本地累积。
+# 配合 pre-push 的 notes 拦截，形成双保险。
+
+git update-ref -d refs/notes/ai-tob 2>/dev/null || true
+exit 0
