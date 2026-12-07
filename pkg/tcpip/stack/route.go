@@ -17,6 +17,7 @@ package stack
 import (
 	"fmt"
 
+	"gvisor.dev/gvisor/pkg/log"
 	"gvisor.dev/gvisor/pkg/tcpip"
 	"gvisor.dev/gvisor/pkg/tcpip/header"
 )
@@ -523,21 +524,22 @@ func (r *Route) IsValidForOutgoing() bool {
 
 // +checklocksread:r.mu
 func (r *Route) isValidForOutgoingRLocked() bool {
-	if !r.outgoingNIC.Enabled() {
+	// Phaethon 根因诊断：逐条件打点区分 invalid state 的确切来源。
+	fail := func(reason string) bool {
+		log.Debugf("route-invalid: %s nic=%d outgoing=%d localAddrEp=%v remote=%s",
+			reason, r.outgoingNIC.ID(), r.localAddressNIC.ID(), r.localAddressEndpoint != nil, r.RemoteAddress())
 		return false
 	}
-
+	if !r.outgoingNIC.Enabled() {
+		return fail("egress-nic-disabled")
+	}
 	localAddressEndpoint := r.localAddressEndpoint
 	if localAddressEndpoint == nil || !r.localAddressNIC.isValidForOutgoing(localAddressEndpoint) {
-		return false
+		return fail("local-addr-endpoint")
 	}
-
-	// If the source NIC and outgoing NIC are different, make sure the stack has
-	// forwarding enabled, or the packet will be handled locally.
 	if r.outgoingNIC != r.localAddressNIC && !isNICForwarding(r.localAddressNIC, r.NetProto()) && (!r.outgoingNIC.stack.handleLocal || !r.outgoingNIC.hasAddress(r.NetProto(), r.RemoteAddress())) {
-		return false
+		return fail("cross-nic-forwarding")
 	}
-
 	return true
 }
 
