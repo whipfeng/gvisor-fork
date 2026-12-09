@@ -1068,7 +1068,7 @@ func (e *endpoint) forwardWithIPIPEncapsulation(route *stack.Route, pkt *stack.P
 	// Fragment the inner packet with the stack's fragmenter and encapsulate
 	// each piece independently; the receiver reassembles the inner packet
 	// normally.
-	if innerMTU := route.MTU(); innerMTU != 0 && uint32(len(innerPkt)) > innerMTU {
+	if innerMTU := route.MTU(); e.protocol.stack.E2ESeal() == nil && innerMTU != 0 && uint32(len(innerPkt)) > innerMTU {
 		// innerPkt comes from ToView(), a copy; the fragmenter reads pkt
 		// directly, so apply this hop's TTL decrement to the packet itself.
 		pktHdr := header.IPv4(pkt.NetworkHeader().Slice())
@@ -1087,10 +1087,7 @@ func (e *endpoint) forwardWithIPIPEncapsulation(route *stack.Route, pkt *stack.P
 		_, _, ferr := e.handleFragments(route, networkMTU, pkt, func(fragPkt *stack.PacketBuffer) tcpip.Error {
 			fragView := fragPkt.ToView()
 			defer fragView.Release()
-			fragOuter, drop := e.buildMeshOuter(localEIP, egressEIP, fragView.AsSlice())
-			if drop {
-				return &tcpip.ErrAborted{}
-			}
+			fragOuter := newIPIPOuterPacket(localEIP, egressEIP, fragView.AsSlice())
 			defer fragOuter.DecRef()
 			if err := e.forwardPacketWithRoute(outerRoute, fragOuter, false /* updateOptions */); err != nil {
 				util.LogModuleDebug("ipip", "fragment forward failed: err=%v\n", err)
@@ -1104,25 +1101,25 @@ func (e *endpoint) forwardWithIPIPEncapsulation(route *stack.Route, pkt *stack.P
 		return nil
 	}
 
-	outerPkt, drop := e.buildMeshOuter(localEIP, egressEIP, innerPkt)
+	outers, drop := e.buildMeshOuters(localEIP, egressEIP, innerPkt, uint32(route.MTU()))
 	if drop {
 		return nil
 	}
-	defer outerPkt.DecRef()
-
-	outerH := header.IPv4(outerPkt.NetworkHeader().Slice())
-
-	// Diagnostic: log outer header created
-	util.LogModuleDebug("ipip", "outer_header: src=%s dst=%s proto=%d ttl=%d totalLen=%d\n",
-		outerH.SourceAddress(), outerH.DestinationAddress(), outerH.Protocol(), outerH.TTL(), outerH.TotalLength())
-
-	// forwardPacketWithRoute expects a header-included packet.
-	fwdErr := e.forwardPacketWithRoute(outerRoute, outerPkt, false /* updateOptions */)
-	if fwdErr != nil {
-		util.LogModuleDebug("ipip", "forwardPacketWithRoute failed: err=%v\n", fwdErr)
-	} else {
-		util.LogModuleDebug("ipip", "forwardPacketWithRoute OK: inner=%s->%s outer=%s->%s\n",
-			innerSrcAddr, innerDstAddr, localEIP, egressEIP)
+	var fwdErr ip.ForwardingError
+	for _, outerPkt := range outers {
+		outerH := header.IPv4(outerPkt.NetworkHeader().Slice())
+		util.LogModuleDebug("ipip", "outer_header: src=%s dst=%s proto=%d ttl=%d totalLen=%d\n",
+			outerH.SourceAddress(), outerH.DestinationAddress(), outerH.Protocol(), outerH.TTL(), outerH.TotalLength())
+		fwdErr = e.forwardPacketWithRoute(outerRoute, outerPkt, false /* updateOptions */)
+		outerPkt.DecRef()
+		if fwdErr != nil {
+			util.LogModuleDebug("ipip", "forwardPacketWithRoute failed: err=%v\n", fwdErr)
+			break
+		}
+	}
+	if fwdErr == nil {
+		util.LogModuleDebug("ipip", "forwardPacketWithRoute OK: inner=%s->%s outer=%s->%s parts=%d\n",
+			innerSrcAddr, innerDstAddr, localEIP, egressEIP, len(outers))
 	}
 	return fwdErr
 }
@@ -1136,20 +1133,25 @@ func (e *endpoint) forwardWithIPIPEncapsulation(route *stack.Route, pkt *stack.P
 // buildMeshOuter applies the optional E2E seal hook and builds the outer mesh
 // packet. When the hook drops (required mode without a usable session) the
 // caller must not fall back to plaintext IPIP.
-func (e *endpoint) buildMeshOuter(localEIP, egressEIP tcpip.Address, inner []byte) (*stack.PacketBuffer, bool) {
-	payload := inner
-	proto := uint8(4)
+func (e *endpoint) buildMeshOuters(localEIP, egressEIP tcpip.Address, inner []byte, maxPayload uint32) ([]*stack.PacketBuffer, bool) {
 	if seal := e.protocol.stack.E2ESeal(); seal != nil {
-		out, p, sealed, drop := seal(egressEIP, inner)
+		parts, sealed, drop := seal(egressEIP, inner, maxPayload)
 		if drop {
 			util.LogModuleDebug("e2e", "seal dropped inner len=%d egress=%s", len(inner), egressEIP)
 			return nil, true
 		}
 		if sealed {
-			payload, proto = out, p
+			if len(parts) == 0 {
+				return nil, true
+			}
+			out := make([]*stack.PacketBuffer, 0, len(parts))
+			for _, p := range parts {
+				out = append(out, newMeshOuterPacket(localEIP, egressEIP, p.Payload, p.Proto))
+			}
+			return out, false
 		}
 	}
-	return newMeshOuterPacket(localEIP, egressEIP, payload, proto), false
+	return []*stack.PacketBuffer{newIPIPOuterPacket(localEIP, egressEIP, inner)}, false
 }
 
 func newIPIPOuterPacket(localEIP, egressEIP tcpip.Address, innerPkt []byte) *stack.PacketBuffer {
@@ -1217,7 +1219,7 @@ func (e *endpoint) writeWithIPIPEncapsulation(r *stack.Route, pkt *stack.PacketB
 
 	// Same inner-MTU contract as the forwarding path: fragment before
 	// encapsulation so the outer path never fragments.
-	if innerMTU := r.MTU(); innerMTU != 0 && uint32(len(innerPkt)) > innerMTU {
+	if innerMTU := r.MTU(); e.protocol.stack.E2ESeal() == nil && innerMTU != 0 && uint32(len(innerPkt)) > innerMTU {
 		networkMTU, err := calculateNetworkMTU(innerMTU, uint32(innerIP.HeaderLength()))
 		if err != nil {
 			util.LogModuleDebug("ipip", "originate fragment inner budget error: len=%d innerMTU=%d err=%v\n",
@@ -1229,10 +1231,7 @@ func (e *endpoint) writeWithIPIPEncapsulation(r *stack.Route, pkt *stack.PacketB
 		_, _, ferr := e.handleFragments(r, networkMTU, pkt, func(fragPkt *stack.PacketBuffer) tcpip.Error {
 			fragView := fragPkt.ToView()
 			defer fragView.Release()
-			fragOuter, drop := e.buildMeshOuter(localEIP, egressEIP, fragView.AsSlice())
-			if drop {
-				return &tcpip.ErrAborted{}
-			}
+			fragOuter := newIPIPOuterPacket(localEIP, egressEIP, fragView.AsSlice())
 			defer fragOuter.DecRef()
 			if err := e.forwardPacketWithRoute(outerRoute, fragOuter, false /* updateOptions */); err != nil {
 				return &tcpip.ErrAborted{}
@@ -1242,29 +1241,26 @@ func (e *endpoint) writeWithIPIPEncapsulation(r *stack.Route, pkt *stack.PacketB
 		return ferr
 	}
 
-	outerPkt, drop := e.buildMeshOuter(localEIP, egressEIP, innerPkt)
+	outers, drop := e.buildMeshOuters(localEIP, egressEIP, innerPkt, uint32(r.MTU()))
 	if drop {
 		return &tcpip.ErrAborted{}
 	}
-	defer outerPkt.DecRef()
-
-	outerH := header.IPv4(outerPkt.NetworkHeader().Slice())
-
-	// Diagnostic: log outer header created
-	util.LogModuleDebug("ipip", "originate outer_header: src=%s dst=%s proto=%d ttl=%d totalLen=%d\n",
-		outerH.SourceAddress(), outerH.DestinationAddress(), outerH.Protocol(), outerH.TTL(), outerH.TotalLength())
-
-	// forwardPacketWithRoute expects a header-included packet.
-	fwdErr := e.forwardPacketWithRoute(outerRoute, outerPkt, false /* updateOptions */)
-	if fwdErr != nil {
-		util.LogModuleDebug("ipip", "originate forwardPacketWithRoute failed: err=%v\n", fwdErr)
-		if other, ok := fwdErr.(*ip.ErrOther); ok {
-			return other.Err
+	for _, outerPkt := range outers {
+		outerH := header.IPv4(outerPkt.NetworkHeader().Slice())
+		util.LogModuleDebug("ipip", "originate outer_header: src=%s dst=%s proto=%d ttl=%d totalLen=%d\n",
+			outerH.SourceAddress(), outerH.DestinationAddress(), outerH.Protocol(), outerH.TTL(), outerH.TotalLength())
+		fwdErr := e.forwardPacketWithRoute(outerRoute, outerPkt, false /* updateOptions */)
+		outerPkt.DecRef()
+		if fwdErr != nil {
+			util.LogModuleDebug("ipip", "originate forwardPacketWithRoute failed: err=%v\n", fwdErr)
+			if other, ok := fwdErr.(*ip.ErrOther); ok {
+				return other.Err
+			}
+			return &tcpip.ErrHostUnreachable{}
 		}
-		return &tcpip.ErrHostUnreachable{}
 	}
-	util.LogModuleDebug("ipip", "originate forwardPacketWithRoute OK: inner=%s->%s outer=%s->%s\n",
-		innerIP.SourceAddress(), innerIP.DestinationAddress(), localEIP, egressEIP)
+	util.LogModuleDebug("ipip", "originate forwardPacketWithRoute OK: inner=%s->%s outer=%s->%s parts=%d\n",
+		innerIP.SourceAddress(), innerIP.DestinationAddress(), localEIP, egressEIP, len(outers))
 	return nil
 }
 

@@ -112,11 +112,17 @@ type RouteDecision struct {
 	InnerMTU uint32
 }
 
-// E2ESealFunc seals a complete inner IP packet for the given egress EIP.
-// It returns the payload to encapsulate, the outer IP protocol to use, whether
-// sealing happened, and whether the packet must be dropped (fail closed).
-// When sealed is false and drop is false the caller falls back to plain IPIP.
-type E2ESealFunc func(egressEIP tcpip.Address, inner []byte) (payload []byte, proto uint8, sealed bool, drop bool)
+// E2ESealed is one sealed payload and the outer IP protocol to use.
+type E2ESealed struct {
+	Payload []byte
+	Proto   uint8
+}
+
+// E2ESealFunc seals a complete inner IP packet for the given egress EIP. It may
+// split the packet into multiple E2E-layer fragments; maxPayload is the maximum
+// plaintext size per packet (0 = no limit). sealed=false means fall back to
+// plain IPIP; drop=true means fail closed.
+type E2ESealFunc func(egressEIP tcpip.Address, inner []byte, maxPayload uint32) (parts []E2ESealed, sealed bool, drop bool)
 
 // E2EOpenFunc decrypts a sealed payload from srcEIP and returns the inner IP
 // packet. ok=false drops the packet.
