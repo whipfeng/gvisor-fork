@@ -1087,7 +1087,10 @@ func (e *endpoint) forwardWithIPIPEncapsulation(route *stack.Route, pkt *stack.P
 		_, _, ferr := e.handleFragments(route, networkMTU, pkt, func(fragPkt *stack.PacketBuffer) tcpip.Error {
 			fragView := fragPkt.ToView()
 			defer fragView.Release()
-			fragOuter := newIPIPOuterPacket(localEIP, egressEIP, fragView.AsSlice())
+			fragOuter, drop := e.buildMeshOuter(localEIP, egressEIP, fragView.AsSlice())
+			if drop {
+				return &tcpip.ErrAborted{}
+			}
 			defer fragOuter.DecRef()
 			if err := e.forwardPacketWithRoute(outerRoute, fragOuter, false /* updateOptions */); err != nil {
 				util.LogModuleDebug("ipip", "fragment forward failed: err=%v\n", err)
@@ -1101,7 +1104,10 @@ func (e *endpoint) forwardWithIPIPEncapsulation(route *stack.Route, pkt *stack.P
 		return nil
 	}
 
-	outerPkt := newIPIPOuterPacket(localEIP, egressEIP, innerPkt)
+	outerPkt, drop := e.buildMeshOuter(localEIP, egressEIP, innerPkt)
+	if drop {
+		return nil
+	}
 	defer outerPkt.DecRef()
 
 	outerH := header.IPv4(outerPkt.NetworkHeader().Slice())
@@ -1127,20 +1133,43 @@ func (e *endpoint) forwardWithIPIPEncapsulation(route *stack.Route, pkt *stack.P
 // egress node's EIP; the peer's frame-level decapsulator matches outer dst
 // against its local EIP. Shared by the forwarding and endpoint-originated
 // write paths.
+// buildMeshOuter applies the optional E2E seal hook and builds the outer mesh
+// packet. When the hook drops (required mode without a usable session) the
+// caller must not fall back to plaintext IPIP.
+func (e *endpoint) buildMeshOuter(localEIP, egressEIP tcpip.Address, inner []byte) (*stack.PacketBuffer, bool) {
+	payload := inner
+	proto := uint8(4)
+	if seal := e.protocol.stack.E2ESeal(); seal != nil {
+		out, p, sealed, drop := seal(egressEIP, inner)
+		if drop {
+			util.LogModuleDebug("e2e", "seal dropped inner len=%d egress=%s", len(inner), egressEIP)
+			return nil, true
+		}
+		if sealed {
+			payload, proto = out, p
+		}
+	}
+	return newMeshOuterPacket(localEIP, egressEIP, payload, proto), false
+}
+
 func newIPIPOuterPacket(localEIP, egressEIP tcpip.Address, innerPkt []byte) *stack.PacketBuffer {
+	return newMeshOuterPacket(localEIP, egressEIP, innerPkt, 4)
+}
+
+func newMeshOuterPacket(localEIP, egressEIP tcpip.Address, payload []byte, proto uint8) *stack.PacketBuffer {
 	const outerHeaderLen = header.IPv4MinimumSize
 	outerPkt := stack.NewPacketBuffer(stack.PacketBufferOptions{
 		ReserveHeaderBytes: outerHeaderLen,
-		Payload:            buffer.MakeWithData(innerPkt),
+		Payload:            buffer.MakeWithData(payload),
 		IsForwardedPacket:  true,
 	})
 	outerPkt.NetworkProtocolNumber = ProtocolNumber // Set to IPv4 (2048)
 
 	outerH := header.IPv4(outerPkt.NetworkHeader().Push(outerHeaderLen))
 	outerH.Encode(&header.IPv4Fields{
-		TotalLength: uint16(outerHeaderLen + len(innerPkt)),
+		TotalLength: uint16(outerHeaderLen + len(payload)),
 		TTL:         64,
-		Protocol:    4, // IPIP (IP protocol number 4)
+		Protocol:    proto,
 		SrcAddr:     localEIP,
 		DstAddr:     egressEIP,
 	})
@@ -1200,7 +1229,10 @@ func (e *endpoint) writeWithIPIPEncapsulation(r *stack.Route, pkt *stack.PacketB
 		_, _, ferr := e.handleFragments(r, networkMTU, pkt, func(fragPkt *stack.PacketBuffer) tcpip.Error {
 			fragView := fragPkt.ToView()
 			defer fragView.Release()
-			fragOuter := newIPIPOuterPacket(localEIP, egressEIP, fragView.AsSlice())
+			fragOuter, drop := e.buildMeshOuter(localEIP, egressEIP, fragView.AsSlice())
+			if drop {
+				return &tcpip.ErrAborted{}
+			}
 			defer fragOuter.DecRef()
 			if err := e.forwardPacketWithRoute(outerRoute, fragOuter, false /* updateOptions */); err != nil {
 				return &tcpip.ErrAborted{}
@@ -1210,7 +1242,10 @@ func (e *endpoint) writeWithIPIPEncapsulation(r *stack.Route, pkt *stack.PacketB
 		return ferr
 	}
 
-	outerPkt := newIPIPOuterPacket(localEIP, egressEIP, innerPkt)
+	outerPkt, drop := e.buildMeshOuter(localEIP, egressEIP, innerPkt)
+	if drop {
+		return &tcpip.ErrAborted{}
+	}
 	defer outerPkt.DecRef()
 
 	outerH := header.IPv4(outerPkt.NetworkHeader().Slice())

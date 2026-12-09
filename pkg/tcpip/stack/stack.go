@@ -112,6 +112,16 @@ type RouteDecision struct {
 	InnerMTU uint32
 }
 
+// E2ESealFunc seals a complete inner IP packet for the given egress EIP.
+// It returns the payload to encapsulate, the outer IP protocol to use, whether
+// sealing happened, and whether the packet must be dropped (fail closed).
+// When sealed is false and drop is false the caller falls back to plain IPIP.
+type E2ESealFunc func(egressEIP tcpip.Address, inner []byte) (payload []byte, proto uint8, sealed bool, drop bool)
+
+// E2EOpenFunc decrypts a sealed payload from srcEIP and returns the inner IP
+// packet. ok=false drops the packet.
+type E2EOpenFunc func(srcEIP tcpip.Address, payload []byte) (inner []byte, ok bool)
+
 // RouteSelector is a callback function that makes routing decisions
 // during FindRoute. It can override normal route table lookup for
 // special cases like fakeIP, IPIP encapsulation, etc.
@@ -273,6 +283,11 @@ type Stack struct {
 	// instead of relying on a hard-coded MSS clamp. Zero means "use the
 	// outgoing NIC's MTU" (pre-existing behaviour).
 	ipipInnerMTU uint32 `state:"nosave"`
+
+	// e2eSeal optionally seals the inner packet before encapsulation.
+	e2eSeal E2ESealFunc `state:"nosave"`
+	// e2eOpen optionally decrypts E2E payloads for the proto-253 tunnel handler.
+	e2eOpen E2EOpenFunc `state:"nosave"`
 
 	// routeDecisionCache caches RouteSelector decisions per destination
 	// address (Phaethon design §2.5). Only decisions with Cacheable=true
@@ -682,6 +697,30 @@ func (s *Stack) IPIPInnerMTU() uint32 {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	return s.ipipInnerMTU
+}
+
+// SetE2EHooks installs the optional seal/open hooks used by the E2E data plane.
+// seal may return drop=true to fail closed. open is consumed by the caller's
+// registered proto-253 tunnel handler.
+func (s *Stack) SetE2EHooks(seal E2ESealFunc, open E2EOpenFunc) {
+	s.mu.Lock()
+	s.e2eSeal = seal
+	s.e2eOpen = open
+	s.mu.Unlock()
+}
+
+// E2ESeal returns the installed seal hook (nil when disabled).
+func (s *Stack) E2ESeal() E2ESealFunc {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.e2eSeal
+}
+
+// E2EOpen returns the installed open hook (nil when disabled).
+func (s *Stack) E2EOpen() E2EOpenFunc {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.e2eOpen
 }
 
 // routeMTU is the route MTU override for a RouteSelector decision: the overlay
