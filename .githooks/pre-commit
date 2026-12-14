@@ -1,0 +1,37 @@
+#!/bin/sh
+# 敏感信息扫描（公开仓库红线，见 docs/specs/doc_management_spec.md §5.1）
+# 安装: git config core.hooksPath .githooks
+set -e
+
+root=$(git rev-parse --show-toplevel 2>/dev/null) || exit 0
+[ -f "$root/.githooks/sensitive-hashes.txt" ] || exit 0
+[ -f "$root/scripts/sensitive-scan.py" ] || exit 0
+
+# Windows 中文控制台默认 GBK，脚本输出 ✓ 等字符会 UnicodeEncodeError。
+# 强制 UTF-8 输入输出，并禁止写 pyc，避免污染工作区。
+export PYTHONUTF8=1
+export PYTHONIOENCODING=utf-8
+export PYTHONDONTWRITEBYTECODE=1
+
+scan="$root/scripts/sensitive-scan.py"
+
+# Windows 上 python3 可能指向 Microsoft Store 占位符（能命中 PATH 但无法执行），
+# 因此先做一次真实的 import 探针，通过后才交给它跑扫描。
+try_interpreter() {
+    "$@" -c 'import sys' >/dev/null 2>&1 || return 1
+    exec "$@" "$scan" --staged
+}
+
+for cand in python3 python; do
+    if command -v "$cand" >/dev/null 2>&1; then
+        try_interpreter "$cand" || true
+    fi
+done
+
+# py 启动器（Windows 官方），可绕开商店占位符。
+if command -v py >/dev/null 2>&1; then
+    try_interpreter py -3 || true
+fi
+
+echo "pre-commit: 未找到可用的 Python 解释器，无法执行敏感信息扫描" >&2
+exit 1

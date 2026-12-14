@@ -1,26 +1,89 @@
 #!/bin/bash
-# Pre-push hook: 禁止推送 AI 会话 notes / authorship 元数据
+# Pre-push hook to validate tag format
 # Install: git config core.hooksPath .githooks
 
 remote="$1"
 url="$2"
 
+# Version tag pattern: v<major>.<minor>.<patch>[+<build>]
+# Build metadata cannot contain dash (to avoid ambiguity with git describe)
+VERSION_PATTERN='^v[0-9]+\.[0-9]+\.[0-9]+(\+[a-zA-Z0-9._]+)?$'
+
 zero=$(git hash-object --stdin </dev/null | tr -d '\n')
+
+root=$(git rev-parse --show-toplevel 2>/dev/null)
+scan="$root/scripts/sensitive-scan.py"
+
+# Pick a real interpreter: on Windows `python3` can be the Store placeholder.
+PY_BIN=""
+for cand in python3 python; do
+    if command -v "$cand" >/dev/null 2>&1 && "$cand" -c 'import sys' >/dev/null 2>&1; then
+        PY_BIN="$cand"; break
+    fi
+done
+if [ -z "$PY_BIN" ] && command -v py >/dev/null 2>&1 && py -3 -c 'import sys' >/dev/null 2>&1; then
+    PY_BIN="py"
+fi
+
+run_scan() {
+    if [ "$PY_BIN" = "py" ]; then
+        PYTHONUTF8=1 PYTHONIOENCODING=utf-8 PYTHONDONTWRITEBYTECODE=1 py -3 "$scan" "$@"
+    else
+        PYTHONUTF8=1 PYTHONIOENCODING=utf-8 PYTHONDONTWRITEBYTECODE=1 "$PY_BIN" "$scan" "$@"
+    fi
+}
+
 while read local_ref local_sha remote_ref remote_sha; do
-    # 禁止推送任何 notes ref（允许删除）
+    # 公开仓库红线：被推送的每个提交都不得含 CA/证书/名单或凭据。
+    # 与 pre-commit 一致，找不到扫描器时 fail-closed。
+    if [ "$local_sha" != "$zero" ]; then
+        if [ -z "$PY_BIN" ] || [ ! -f "$scan" ]; then
+            echo "" >&2
+            echo "ERROR: 未找到可用的 Python 或 scripts/sensitive-scan.py，拒绝推送" >&2
+            echo "" >&2
+            exit 1
+        fi
+        tip=$(git rev-parse "${local_sha}^{commit}" 2>/dev/null || echo "$local_sha")
+        if [ "$remote_sha" != "$zero" ] && git cat-file -e "${remote_sha}^{commit}" 2>/dev/null; then
+            scan_range="${remote_sha}..${tip}"
+        else
+            scan_range="${tip} --not --remotes"
+        fi
+        scanned=0
+        for c in $(git rev-list $scan_range 2>/dev/null | head -n 200); do
+            scanned=1
+            if ! run_scan --commit "$c" >/dev/null; then
+                echo "" >&2
+                echo "ERROR: 提交 $c 命中敏感信息红线，拒绝推送。" >&2
+                run_scan --commit "$c" >&2 || true
+                echo "" >&2
+                exit 1
+            fi
+        done
+        if [ "$scanned" -eq 0 ] && ! run_scan --commit "$tip" >/dev/null; then
+            echo "" >&2
+            echo "ERROR: 推送 tip $tip 命中敏感信息红线，拒绝推送。" >&2
+            run_scan --commit "$tip" >&2 || true
+            echo "" >&2
+            exit 1
+        fi
+    fi
+
+    # 公开仓库红线：禁止推送任何 AI 会话 notes 元数据（允许删除）
     case "$remote_ref" in
         refs/notes/*)
             if [ "$local_sha" != "$zero" ]; then
-                echo "" >&2
+                echo ""
                 echo "ERROR: 禁止推送 AI 会话元数据 ref: $remote_ref" >&2
                 echo "（如需清理，请使用删除推送：git push origin :$remote_ref）" >&2
-                echo "" >&2
+                echo ""
                 exit 1
             fi
             ;;
     esac
 
-    # 禁止推送自动化工具的 authorship / 会话元数据提交
+    # 公开仓库红线：禁止推送 AI authorship / 会话元数据提交
+    # 典型形态：自动化工具作者、xx/<40位sha> 元数据路径、authorship JSON 提交信息
     # 具体作者特征从本地 .git/info/ai-author-patterns.txt 读取，避免把工具名写入公开仓库
     ai_patterns_file="$(git rev-parse --git-dir)/info/ai-author-patterns.txt"
     if [ "$local_sha" != "$zero" ]; then
@@ -51,6 +114,42 @@ while read local_ref local_sha remote_ref remote_sha; do
             echo "" >&2
             exit 1
         fi
+    fi
+
+    # Check if this is a tag push
+    if echo "$remote_ref" | grep -q "^refs/tags/"; then
+        tag_name="${remote_ref#refs/tags/}"
+        
+        # Skip if deleting a tag
+        if [ "$local_sha" = "$zero" ]; then
+            continue
+        fi
+        
+        # Validate tag format
+        if ! echo "$tag_name" | grep -qE "$VERSION_PATTERN"; then
+            echo ""
+            echo "=========================================="
+            echo "ERROR: Invalid tag format: $tag_name"
+            echo "=========================================="
+            echo ""
+            echo "Expected format: v<major>.<minor>.<patch>[+<build>]"
+            echo ""
+            echo "Examples:"
+            echo "  v1.0.0          - plain release"
+            echo "  v1.0.0+mesh     - with build metadata"
+            echo "  v2.1.3+tun-v2   - build metadata can contain dashes"
+            echo ""
+            echo "Do NOT use dash (-) before the + sign!"
+            echo "  BAD:  v1.0.0-mesh   (conflicts with git describe)"
+            echo "  GOOD: v1.0.0+mesh"
+            echo ""
+            echo "Use ./scripts/create-tag.sh to create valid tags."
+            echo "=========================================="
+            echo ""
+            exit 1
+        fi
+        
+        echo "✓ Tag format valid: $tag_name"
     fi
 done
 
