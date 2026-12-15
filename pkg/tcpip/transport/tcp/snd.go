@@ -1207,8 +1207,14 @@ func (s *sender) sendData() {
 }
 
 const (
-	cwndCapFloorSegs = 128
-	cwndCapCeilSegs  = 512
+	// cwndCapFloorSegsDefault is the floor of the adaptive in-flight cap.
+	// 128 was measured as a hard per-flow ceiling on multi-hop carriers: six
+	// concurrent bulk flows each pinned at 128 segments (4 x BDP fell below the
+	// floor), which fixed every flow at MSS*128/RTT and left the carrier's
+	// measured headroom unused. The floor is now tunable and defaults to 256
+	// for the multi-flow BDP experiment.
+	cwndCapFloorSegsDefault = 256
+	cwndCapCeilSegs         = 512
 	// cwndBDPGainDefault is the conservative gain used unless the embedding
 	// application raises it via SetCwndBDPGain (clean, low-reorder carriers
 	// such as the direct UDP leg can absorb 16x; lossy/reordering carriers
@@ -1218,6 +1224,22 @@ const (
 
 // cwndBDPGain is the process-wide adaptive BDP gain (see adaptiveMaxCwnd).
 var cwndBDPGain atomic.Uint64
+
+// cwndCapFloor is the process-wide adaptive window floor. The embedding
+// application may override it at startup (PHAETHON_CWND_CAP_FLOOR) for
+// experiments; zero restores the default.
+var cwndCapFloor atomic.Uint64
+
+func init() { cwndCapFloor.Store(cwndCapFloorSegsDefault) }
+
+// SetCwndCapFloor overrides the adaptive window floor in segments. v == 0
+// restores the default.
+func SetCwndCapFloor(v uint64) {
+	if v == 0 {
+		v = cwndCapFloorSegsDefault
+	}
+	cwndCapFloor.Store(v)
+}
 
 func init() { cwndBDPGain.Store(cwndBDPGainDefault) }
 
@@ -1262,7 +1284,8 @@ func (s *sender) sampleDelivery(ackedSegs int) {
 // delivery-rate EWMA and RACK minRTT. A single fast flow can use a much larger
 // window than the old fixed 128; with many flows it converges near 128.
 func (s *sender) adaptiveMaxCwnd() int {
-	capSegs := cwndCapFloorSegs
+	floor := int(cwndCapFloor.Load())
+	capSegs := floor
 	if s.MaxPayloadSize > 0 && s.delivRate > 0 {
 		if minRTT := s.rc.minRTT; minRTT > 0 {
 			bdpSegs := s.delivRate * minRTT.Seconds() / float64(s.MaxPayloadSize)
@@ -1273,8 +1296,8 @@ func (s *sender) adaptiveMaxCwnd() int {
 			capSegs = int(gain * bdpSegs)
 		}
 	}
-	if capSegs < cwndCapFloorSegs {
-		capSegs = cwndCapFloorSegs
+	if capSegs < floor {
+		capSegs = floor
 	}
 	if capSegs > cwndCapCeilSegs {
 		capSegs = cwndCapCeilSegs
