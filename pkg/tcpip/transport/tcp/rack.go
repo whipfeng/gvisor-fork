@@ -50,6 +50,11 @@ const (
 	// reset to its initial value of minRTT/4.
 	// See: https://tools.ietf.org/html/draft-ietf-tcpm-rack-08#section-7.2.
 	tcpRACKRecoveryThreshold = 16
+
+	// maxReoWndIncr bounds the DSACK-driven reorder window at 8*min_RTT
+	// (reo_wnd = min_RTT/4 * incr), matching Linux's reo_wnd_steps growth
+	// without letting one pathological connection inflate it forever.
+	maxReoWndIncr = 32
 )
 
 // RACK is a loss detection algorithm used in TCP to detect packet loss and
@@ -316,21 +321,18 @@ func (rc *rackControl) updateRACKReorderWindow() {
 	snd := rc.snd
 	now := snd.ep.stack.Clock().NowMonotonic()
 
-	// React to DSACK once per round trip.
-	// If SND.UNA < RACK.rtt_seq:
-	//   RACK.dsack = false
-	if snd.SndUna.LessThan(rc.RTTSeq) {
-		dsackSeen = false
-	}
-
-	// If RACK.dsack:
-	//   RACK.reo_wnd_incr += 1
-	//   RACK.dsack = false
-	//   RACK.rtt_seq = SND.NXT
-	//   RACK.reo_wnd_persist = 16
+	// React to every DSACK, like Linux's reo_wnd_steps growth. The draft's
+	// once-per-round gate (drop the flag while SND.UNA < RACK.rtt_seq)
+	// suppresses a whole burst: an overlay that delivers ACKs with a queueing
+	// delay far above min_RTT produces many spurious retransmits at once, and
+	// the window then stays pinned at min_RTT/4 while RACK keeps marking
+	// delayed ACKs as lost. A DSACK is direct evidence that the previous loss
+	// mark was spurious, so it must widen the tolerance now.
 	if dsackSeen {
-		rc.ReoWndIncr++
-		dsackSeen = false
+		if rc.ReoWndIncr < maxReoWndIncr {
+			rc.ReoWndIncr++
+		}
+		rc.DSACKSeen = false
 		rc.RTTSeq = snd.SndNxt
 		rc.ReoWndPersist = tcpRACKRecoveryThreshold
 		if reoDSACKBoost > 0 {
@@ -357,8 +359,12 @@ func (rc *rackControl) updateRACKReorderWindow() {
 	//   Else if RACK.pkts_sacked >= RACK.dupthresh:
 	//     RACK.reo_wnd = 0
 	//     return
+	// Zero the window only while no reordering has been observed. A DSACK
+	// that has grown ReoWndIncr is the same evidence (a loss mark was
+	// spurious), so recovery must keep the widened window instead of
+	// retransmitting again after the next delayed ACK.
 	boost := reoDSACKBoost > 0 && now.Before(rc.reoWndBoostUntil)
-	if !rc.Reord && !boost {
+	if !rc.Reord && !boost && rc.ReoWndIncr <= 1 {
 		if snd.state == tcpip.RTORecovery || snd.state == tcpip.SACKRecovery {
 			rc.ReoWnd = 0
 			return
