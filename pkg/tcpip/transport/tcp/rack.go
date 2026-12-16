@@ -51,10 +51,11 @@ const (
 	// See: https://tools.ietf.org/html/draft-ietf-tcpm-rack-08#section-7.2.
 	tcpRACKRecoveryThreshold = 16
 
-	// maxReoWndIncr bounds the DSACK-driven reorder window at 8*min_RTT
-	// (reo_wnd = min_RTT/4 * incr), matching Linux's reo_wnd_steps growth
-	// without letting one pathological connection inflate it forever.
-	maxReoWndIncr = 32
+	// maxReoWndIncr bounds the DSACK-driven reorder window multiplier. The
+	// resulting window is still clamped to SRTT below, so the effective
+	// tolerance never exceeds one RTT (the draft's formula); the multiplier
+	// only decides how fast a DSACK burst can get there.
+	maxReoWndIncr = 255
 )
 
 // RACK is a loss detection algorithm used in TCP to detect packet loss and
@@ -68,9 +69,11 @@ const (
 type rackControl struct {
 	TCPRACKState
 
-	// exitedRecovery indicates if the connection is exiting loss recovery.
-	// This flag is set if the sender is leaving the recovery after
-	// receiving an ACK and is reset during updating of reorder window.
+	// exitedRecovery is the draft's "just left loss recovery" flag. It is
+	// kept because tcp_state_autogen.go is generated and references it, but
+	// updateRACKReorderWindow no longer decays ReoWndIncr on recovery exit:
+	// an overlay that oscillates in and out of recovery burned that budget
+	// in seconds and snapped the window back to min_RTT/4.
 	exitedRecovery bool
 
 	// minRTT is the estimated minimum RTT of the connection.
@@ -338,17 +341,12 @@ func (rc *rackControl) updateRACKReorderWindow() {
 		if reoDSACKBoost > 0 {
 			rc.reoWndBoostUntil = now.Add(reoDSACKBoost)
 		}
-	} else if rc.exitedRecovery {
-		// Else if exiting loss recovery:
-		//   RACK.reo_wnd_persist -= 1
-		//   If RACK.reo_wnd_persist <= 0:
-		//      RACK.reo_wnd_incr = 1
-		rc.ReoWndPersist--
-		if rc.ReoWndPersist <= 0 {
-			rc.ReoWndIncr = 1
-		}
-		rc.exitedRecovery = false
 	}
+	// The draft decays ReoWndIncr after ReoWndPersist recovery exits, but an
+	// overlay that oscillates in and out of recovery burns those 16 exits
+	// within seconds and snaps the window back to min_RTT/4 while DSACKs are
+	// still arriving. Keep the DSACK-grown window: it is bounded by SRTT and
+	// only grows on evidence that a loss mark was wrong.
 
 	// Reorder window is zero during loss recovery, or when the number of
 	// DUPACKs exceeds the classic DUPACKthreshold.
