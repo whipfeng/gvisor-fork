@@ -319,6 +319,29 @@ type TransportProtocol interface {
 	Parse(pkt *PacketBuffer) (ok bool)
 }
 
+// TunnelResult is the outcome of a tunnel protocol's decapsulation attempt.
+// Making ownership explicit prevents a handler that claimed a packet from
+// falling through to unknown-transport-protocol handling: that fall-through
+// emits ICMP protocol-unreachable for every keepalive, partial fragment or
+// policy-dropped inner packet.
+type TunnelResult int
+
+const (
+	// TunnelResultUnhandled means the packet does not belong to this tunnel;
+	// the network layer continues with normal processing.
+	TunnelResultUnhandled TunnelResult = iota
+
+	// TunnelResultConsumed means the tunnel claimed the packet but produced no
+	// deliverable inner packet (partial reassembly, keepalive, malformed inner,
+	// policy drop). The packet must be dropped silently: no ICMP error and no
+	// fall-through to transport dispatch.
+	TunnelResultConsumed
+
+	// TunnelResultDelivered means the returned inner packet must be processed
+	// by the network layer as a fresh IPv4 packet.
+	TunnelResultDelivered
+)
+
 // TunnelProtocol is the interface that network-layer tunnel protocols (like IPIP,
 // GRE, VXLAN) must implement. Unlike TransportProtocol which creates socket endpoints,
 // TunnelProtocol decapsulates tunnel packets and returns the inner packet for normal
@@ -328,15 +351,17 @@ type TunnelProtocol interface {
 	// (e.g., 4 for IPIP, 47 for GRE).
 	Number() tcpip.TransportProtocolNumber
 
-	// ShouldDecapsulate checks if this packet should be decapsulated by this handler.
-	// For example, IPIP checks if outer destination matches local EIP.
-	// Returns true if the packet should be decapsulated, false otherwise.
-	ShouldDecapsulate(pkt *PacketBuffer) bool
-
-	// Decapsulate decapsulates the tunnel packet and returns the inner packet.
-	// The caller is responsible for releasing the returned packet buffer.
-	// Returns nil if decapsulation fails.
-	Decapsulate(pkt *PacketBuffer) *PacketBuffer
+	// Decapsulate inspects pkt and reports the disposition of the packet.
+	// A handler that identifies the packet as its own must return either
+	// TunnelResultDelivered with a complete inner IPv4 packet, or
+	// TunnelResultConsumed when it has no deliverable inner packet (fragment
+	// pending reassembly, keepalive, malformed payload, policy drop).
+	// TunnelResultUnhandled means the packet was not claimed and normal IPv4
+	// processing continues.
+	//
+	// inner must be non-nil if and only if the result is TunnelResultDelivered;
+	// the caller is responsible for releasing it.
+	Decapsulate(pkt *PacketBuffer) (inner *PacketBuffer, result TunnelResult)
 }
 
 // TransportPacketDisposition is the result from attempting to deliver a packet

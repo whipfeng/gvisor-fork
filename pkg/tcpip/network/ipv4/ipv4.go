@@ -1720,14 +1720,14 @@ func (e *endpoint) handleValidatedPacket(h header.IPv4, pkt *stack.PacketBuffer,
 		e.dispatcher.DeliverRawPacket(h.TransportProtocol(), pkt)
 	}
 
-	// Phaethon: Check for registered tunnel protocol handlers (IPIP, GRE, etc.).
-	// If a handler is registered for this protocol number and wants to decapsulate
-	// this packet, do so and recursively process the inner packet.
+	// Phaethon: registered network-layer tunnel protocols (IPIP, E2E, GRE, ...).
+	// The handler reports an explicit disposition: Delivered (process the inner
+	// packet), Consumed (the handler owns the packet and dropped it — no ICMP and
+	// no transport dispatch), or Unhandled (continue normal processing).
 	if tunnelProto := e.protocol.stack.GetTunnelProtocol(h.TransportProtocol()); tunnelProto != nil {
-		util.LogModuleDebug("ipip", "proto=%d tunnel handler found\n", h.TransportProtocol())
-		if tunnelProto.ShouldDecapsulate(pkt) {
-			util.LogModuleDebug("ipip", "ShouldDecapsulate returned true\n")
-			innerPkt := tunnelProto.Decapsulate(pkt)
+		innerPkt, result := tunnelProto.Decapsulate(pkt)
+		switch result {
+		case stack.TunnelResultDelivered:
 			if innerPkt != nil {
 				defer innerPkt.DecRef()
 				util.LogModuleDebug("ipip", "calling HandlePacket for inner packet (full flow with parseAndValidate)\n")
@@ -1737,11 +1737,18 @@ func (e *endpoint) handleValidatedPacket(h header.IPv4, pkt *stack.PacketBuffer,
 				// The inner packet from Decapsulate has its data in Data() (Payload),
 				// NOT in NetworkHeader, so we must NOT read NetworkHeader here.
 				e.HandlePacket(innerPkt)
-				return
 			}
-			util.LogModuleDebug("ipip", "Decapsulate returned nil\n")
+			return
+		case stack.TunnelResultConsumed:
+			if innerPkt != nil {
+				// Defensive: a Consumed result must not leak a packet buffer.
+				innerPkt.DecRef()
+			}
+			util.LogModuleDebug("ipip", "tunnel proto=%d consumed packet\n", h.TransportProtocol())
+			return
+		default: // stack.TunnelResultUnhandled
+			util.LogModuleDebug("ipip", "tunnel proto=%d unhandled, continuing\n", h.TransportProtocol())
 		}
-		// Handler doesn't want to decapsulate this packet, continue with normal processing
 	}
 
 	stats := e.stats
